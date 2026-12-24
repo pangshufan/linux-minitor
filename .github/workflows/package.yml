@@ -26,9 +26,15 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+      - uses: actions/setup-node@v4
+        if: matrix.component == 'server' && matrix.os == 'linux' && matrix.arch == 'amd64'
+        with:
+          node-version: '22'
       - name: Test
         if: matrix.component == 'server' && matrix.os == 'linux' && matrix.arch == 'amd64'
-        run: go test -mod=readonly ./...
+        run: |
+          go test -mod=readonly ./...
+          node --test server/tests/dashboard-history.test.cjs
       - name: Test Linux installer
         if: matrix.component == 'agent' && matrix.os == 'linux' && matrix.arch == 'amd64'
         run: |
@@ -46,8 +52,15 @@ jobs:
           mkdir -p "$package/bin" "$package/configs" "$package/docs"
           executable="monitor-$COMPONENT"
           if [[ "$TARGET_OS" == windows ]]; then executable+=".exe"; fi
+          flags=""
+          if [[ "$COMPONENT" == agent ]]; then
+            version="dev-${GITHUB_SHA:0:12}"
+            if [[ "$GITHUB_REF_TYPE" == tag ]]; then version="$GITHUB_REF_NAME"; fi
+            [[ "$version" =~ ^[a-zA-Z0-9_.+/-]+$ ]] || exit 1
+            flags="-X main.version=$version -X main.gitCommit=$GITHUB_SHA -X main.buildTime=$(date -u +%FT%TZ)"
+          fi
           CGO_ENABLED=0 GOOS="$TARGET_OS" GOARCH="$TARGET_ARCH" \
-            go build -mod=readonly -trimpath -o "$package/bin/$executable" "./$COMPONENT"
+            go build -ldflags "$flags" -mod=readonly -trimpath -o "$package/bin/$executable" "./$COMPONENT"
           cp docs/install.md docs/agent-integration.md "$package/docs/"
           if [[ "$COMPONENT" == agent ]]; then
             if [[ "$TARGET_OS" == windows ]]; then
@@ -59,7 +72,7 @@ jobs:
             fi
           else
             cp configs/server*.json configs/alerts.example.json "$package/configs/"
-            cp docs/alerts.md "$package/docs/"
+            cp docs/storage.md docs/alerts.md "$package/docs/"
             cp deploy/postgres-history-index.sql deploy/init-server-pki.sh "$package/"
           fi
           if [[ "$TARGET_OS" == linux ]]; then
@@ -85,6 +98,13 @@ jobs:
           go-version-file: go.mod
       - run: go test -mod=readonly ./agent
 
+      - name: Self-test Windows collector without credentials
+        shell: pwsh
+        run: |
+          go build -o monitor-agent.exe ./agent
+          $report = .\monitor-agent.exe -diagnose | ConvertFrom-Json
+          if (!$report.agent.version -or !$report.memory_bytes.commit_limit -or !$report.capabilities.paging.state) { throw 'incomplete diagnostic report' }
+
       - name: Validate Windows installer syntax
         shell: pwsh
         run: |
@@ -96,3 +116,70 @@ jobs:
       - name: Test Windows service installer
         shell: powershell
         run: .\deploy\tests\windows-installer.ps1
+
+  test-timescale:
+    runs-on: ubuntu-latest
+    services:
+      pg:
+        image: timescale/timescaledb:latest-pg16
+        env:
+          POSTGRES_PASSWORD: ci_only
+          POSTGRES_DB: monitor_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d monitor_ci"
+          --health-interval 5s --health-timeout 5s --health-retries 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Test hypertables and policies
+        env:
+          MONITOR_TIMESCALE_TEST_DSN: postgres://postgres:ci_only@localhost:5432/monitor_ci?sslmode=disable
+        run: |
+          psql "$MONITOR_TIMESCALE_TEST_DSN" -v ON_ERROR_STOP=1 -c 'CREATE EXTENSION IF NOT EXISTS timescaledb'
+          go test -count=1 -run '^TestTimescaleStorage$' ./server
+
+  release:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [package, test-windows-agent, test-timescale]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: monitor-*
+          merge-multiple: true
+          path: packages
+      - name: Verify archives and publish the tagged build
+        working-directory: packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          tag=$GITHUB_REF_NAME
+          [[ "$tag" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
+          files=()
+          for component in agent server; do
+            for arch in amd64 arm64; do
+              file="monitor-$component-linux-$arch.tar.gz"
+              tar -tzf "$file" > listing
+              grep -Fx "monitor-$component-linux-$arch/bin/monitor-$component" listing
+              files+=("$file")
+            done
+            file="monitor-$component-windows-amd64.zip"
+            unzip -tq "$file"
+            unzip -Z1 "$file" > listing
+            grep -Fx "monitor-$component-windows-amd64/bin/monitor-$component.exe" listing
+            files+=("$file")
+          done
+          sha256sum "${files[@]}" > SHA256SUMS
+          gh release create "$tag" --verify-tag --draft --title "Monitor $tag" --generate-notes "${files[@]}" SHA256SUMS
+          gh release download "$tag" --dir verify
+          (cd verify && sha256sum -c ../SHA256SUMS && cmp SHA256SUMS ../SHA256SUMS)
+          gh release edit "$tag" --draft=false --latest
+          gh release view "$tag" --json url,isDraft,assets --jq '{url,isDraft,assets:[.assets[].name]}'

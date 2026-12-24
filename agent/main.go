@@ -19,6 +19,9 @@ import (
 )
 
 type config struct {
+	diagnose                             bool
+	windowsGPUNVML                       bool
+	windowsNVMLPath                      string
 	windowsCPUMode                       string
 	services                             []serviceConfig
 	processDiscovery, processPSSInterval time.Duration
@@ -39,8 +42,11 @@ type config struct {
 
 func parseConfig() (config, error) {
 	var c config
+	flag.BoolVar(&c.diagnose, "diagnose", false, "run three local samples without connecting to Server")
 	var windows string
 	var services configfile.JSONValue
+	flag.BoolVar(&c.windowsGPUNVML, "windows-gpu-nvml", false, "enable optional NVIDIA NVML telemetry on Windows")
+	flag.StringVar(&c.windowsNVMLPath, "windows-nvml-path", "", "absolute path to nvml.dll; defaults to trusted driver locations")
 	flag.StringVar(&c.windowsCPUMode, "windows-cpu-mode", "auto", "Windows CPU strategy: auto, time or utility")
 	flag.Var(&services, "process-services", "JSON array of named services and selectors")
 	flag.DurationVar(&c.processDiscovery, "process-discovery-interval", 5*time.Second, "command selector discovery interval")
@@ -58,7 +64,7 @@ func parseConfig() (config, error) {
 	flag.StringVar(&c.tlsKey, "tls-key", "", "client private key")
 	flag.StringVar(&c.tlsCA, "tls-ca", "", "trusted server CA")
 	flag.DurationVar(&c.sample, "sample-interval", time.Second, "kernel sampling interval")
-	flag.StringVar(&windows, "windows", "", "additional comma-separated calculation windows")
+	flag.StringVar(&windows, "windows", "auto", "additional windows (auto: compatible 5s,30s; empty: base only)")
 	flag.DurationVar(&c.inventory, "inventory-interval", 5*time.Minute, "hardware and storage discovery interval")
 	flag.DurationVar(&c.filesystems, "filesystem-interval", 15*time.Second, "mounted filesystem capacity interval")
 	flag.DurationVar(&c.push, "push-interval", 30*time.Second, "snapshot report interval")
@@ -84,13 +90,13 @@ func parseConfig() (config, error) {
 	if c.hostID == "" {
 		c.hostID = platformHostID()
 	}
-	if !transport.ValidHostID(c.hostID) {
+	if !c.diagnose && !transport.ValidHostID(c.hostID) {
 		return c, errors.New("specify a valid -host-id (letters, digits, dots, underscores or hyphens)")
 	}
 	if c.processLimit < 1 || c.processLimit > 10000 {
 		return c, errors.New("process-limit must be 1–10000")
 	}
-	if c.server == "" || (c.tlsEnabled && (c.tlsCert == "" || c.tlsKey == "" || c.tlsCA == "")) {
+	if !c.diagnose && (c.server == "" || (c.tlsEnabled && (c.tlsCert == "" || c.tlsKey == "" || c.tlsCA == ""))) {
 		return c, errors.New("-server, -tls-cert, -tls-key and -tls-ca are required")
 	}
 	if c.sample <= 0 || c.inventory <= 0 || c.filesystems <= 0 || c.push < time.Second ||
@@ -98,6 +104,9 @@ func parseConfig() (config, error) {
 		return c, errors.New("invalid interval (push 1s–24h, heartbeat 1s–1h)")
 	}
 
+	if windows == "auto" {
+		windows = automaticWindows(c.sample)
+	}
 	c.windows = []time.Duration{c.sample}
 	seen := map[time.Duration]bool{c.sample: true}
 	if windows != "" {
@@ -119,6 +128,10 @@ func parseConfig() (config, error) {
 }
 
 type agent struct {
+	reportMu    sync.Mutex
+	segments    networkSegments
+	peaks       peakSet
+	peakStart   time.Time
 	hostID      string
 	metrics     atomic.Pointer[metricSnapshot]
 	inventory   atomic.Pointer[inventorySnapshot]
@@ -139,6 +152,9 @@ func run() error {
 	version, err := checkPlatform(c)
 	if err != nil {
 		return err
+	}
+	if c.diagnose {
+		return diagnose(c, version)
 	}
 	var tlsConfig *tls.Config
 	if c.tlsEnabled {

@@ -4,9 +4,19 @@ import (
 	"context"
 	"strings"
 	"time"
+
+	"monitor/protocol"
 )
 
 type metricSnapshot struct {
+	NetworkAverages   map[string][]protocol.NetworkAverage `json:"network_averages,omitempty"`
+	AveragesTruncated bool                                 `json:"network_averages_truncated,omitempty"`
+	Agent             buildInfo                            `json:"agent"`
+	Capabilities      map[string]capability                `json:"capabilities,omitempty"`
+	Peaks             peakSet                              `json:"peaks,omitempty"`
+	PageFiles         []map[string]any                     `json:"page_files,omitempty"`
+	GPUInfo           map[string]map[string]string         `json:"gpu_info,omitempty"`
+
 	Processes        *processSnapshot             `json:"processes,omitempty"`
 	SampleID         uint64                       `json:"sample_id"`
 	CollectedAt      time.Time                    `json:"collected_at"`
@@ -22,6 +32,10 @@ type metricSnapshot struct {
 }
 
 type metricWindow struct {
+	CPUIssue      string                        `json:"cpu_issue,omitempty"`
+	SamplingGaps  int                           `json:"sampling_gaps,omitempty"`
+	RateElapsedMS map[string]float64            `json:"rate_elapsed_ms,omitempty"`
+	RateIssues    map[string]map[string]string  `json:"rate_issues,omitempty"`
 	CPUSelection  *cpuSelection                 `json:"cpu_selection,omitempty"`
 	ServiceStatus map[string]map[string]string  `json:"service_status,omitempty"`
 	RequestedMS   float64                       `json:"requested_ms"`
@@ -34,17 +48,25 @@ type metricWindow struct {
 }
 
 type rawSample struct {
-	cpuNative any
-	services  map[string]rawService
-	at        time.Time
-	cpu       map[string][]uint64
-	counters  map[string]map[string]uint64
+	diskNative *diskSample
+	gpuNative  *gpuRawSample
+	counterAt  map[string]time.Time
+	identities map[string]string
+	cpuNative  any
+	services   map[string]rawService
+	at         time.Time
+	cpu        map[string][]uint64
+	counters   map[string]map[string]uint64
 }
 
 func (a *agent) collectMetrics(ctx context.Context, c config) {
 	var id uint64
 	cpuSampler := newPlatformCPUSampler(c)
 	defer cpuSampler.close()
+	diskSampler := newPlatformDiskSampler()
+	defer diskSampler.close()
+	telemetry := newPlatformTelemetrySampler(c)
+	defer telemetry.close()
 	processes := newProcessCollector()
 	defer processes.close()
 	longest := c.sample
@@ -56,7 +78,9 @@ func (a *agent) collectMetrics(ctx context.Context, c config) {
 		id++
 		s, raw := readMetrics(id)
 		cpuSampler.collect(&raw)
+		diskSampler.collect(&raw, s)
 		processes.collect(c, s, &raw)
+		telemetry.collect(&raw, s)
 		if len(history) > 0 {
 			s.SampleIntervalMS = millis(raw.at.Sub(history[len(history)-1].at))
 		}
@@ -68,7 +92,7 @@ func (a *agent) collectMetrics(ctx context.Context, c config) {
 			history = history[:len(history)-1]
 		}
 		history = append(history, raw)
-		a.metrics.Store(s)
+		a.publish(s, c)
 	})
 }
 
@@ -97,22 +121,55 @@ func calculateWindow(current rawSample, history []rawSample, requested, sample t
 
 	elapsed := current.at.Sub(base.at)
 	if elapsed <= 0 {
+		w.Status = "invalid_interval"
 		return w
 	}
-	w.Status, w.Start, w.ElapsedMS = "ok", &base.at, millis(elapsed)
+	w.Start, w.ElapsedMS = &base.at, millis(elapsed)
+	// A delayed/catch-up sample cannot be presented as a nominal short window.
+	if requested == sample && !regularSampleInterval(elapsed, sample) {
+		w.Status = "sampling_gap"
+		w.SamplingGaps = 1
+		return w
+	}
+	nextAt := current.at
+	for i := len(history) - 1; i >= 0 && !history[i].at.Before(base.at); i-- {
+		if !regularSampleInterval(nextAt.Sub(history[i].at), sample) {
+			w.SamplingGaps++
+		}
+		nextAt = history[i].at
+	}
+	w.Status = "ok"
+	w.RateElapsedMS = make(map[string]float64)
+	w.RateIssues = make(map[string]map[string]string)
 	w.Rates = make(map[string]map[string]float64)
 	for group, counters := range current.counters {
+		if !sameCounterIdentity(current, base, group) {
+			setRateIssue(&w, group, "_source", "identity_changed_or_unavailable")
+			continue
+		}
+		groupElapsed := counterTimestamp(current, group).Sub(counterTimestamp(base, group))
+		if groupElapsed <= 0 {
+			setRateIssue(&w, group, "_source", "invalid_interval")
+			continue
+		}
+		w.RateElapsedMS[group] = millis(groupElapsed)
+		if requested == sample && !regularSampleInterval(groupElapsed, sample) {
+			setRateIssue(&w, group, "_source", "sampling_gap")
+			continue
+		}
 		rates := make(map[string]float64)
 		for name, value := range counters {
 			previous, ok := base.counters[group][name]
 			if !ok || value < previous {
+				setRateIssue(&w, group, name, "insufficient_or_reset")
 				continue
 			}
 			// A missing or reset counter inside a longer window invalidates its rate.
-			if requested != sample && !counterContinuous(history, base.at, group, name, value) {
+			if requested != sample && !counterContinuous(history, base.at, group, name, value, current) {
+				setRateIssue(&w, group, name, "discontinuous_counter")
 				continue
 			}
-			rates[name] = float64(value-previous) / elapsed.Seconds()
+			rates[name] = float64(value-previous) / groupElapsed.Seconds()
 		}
 		if strings.HasPrefix(group, "process/") {
 			if cpu, ok := rates["cpu_time_ns"]; ok {
@@ -142,9 +199,16 @@ func calculateWindow(current rawSample, history []rawSample, requested, sample t
 		}
 	}
 	w.CPU = make(map[string]map[string]float64)
+	cpuTopologyOK := cpuTopologyContinuous(current, history, base.at)
+	if !cpuTopologyOK {
+		w.CPUIssue = "processor_topology_changed_or_missing"
+	}
 	for name, counters := range current.cpu {
 		previous := base.cpu[name]
 		if len(previous) != len(counters) {
+			continue
+		}
+		if !cpuTopologyOK {
 			continue
 		}
 		if requested != sample && !cpuContinuous(history, base.at, name, counters) {
@@ -155,6 +219,8 @@ func calculateWindow(current rawSample, history []rawSample, requested, sample t
 		}
 	}
 	calculatePlatformCPU(&w, current, history, base)
+	calculateDiskWindows(&w, current, history, base, sample)
+	calculateGPUWindow(&w, current, history, base, sample)
 	calculateServiceRates(&w, current, history, base)
 	return w
 }
@@ -163,12 +229,15 @@ func distance(d time.Duration) time.Duration {
 	return d.Abs()
 }
 
-func counterContinuous(history []rawSample, base time.Time, group, key string, next uint64) bool {
+func counterContinuous(history []rawSample, base time.Time, group, key string, next uint64, current rawSample) bool {
+	nextAt := counterTimestamp(current, group)
 	for i := len(history) - 1; i >= 0 && !history[i].at.Before(base); i-- {
 		value, ok := history[i].counters[group][key]
-		if !ok || value > next {
+		at := counterTimestamp(history[i], group)
+		if !ok || value > next || !sameCounterIdentity(current, history[i], group) || !at.Before(nextAt) {
 			return false
 		}
+		nextAt = at
 		next = value
 	}
 	return true
@@ -181,7 +250,7 @@ func cpuContinuous(history []rawSample, base time.Time, key string, next []uint6
 			return false
 		}
 		for j, value := range values {
-			if value > next[j] {
+			if value > next[j] && j != 4 { // Linux permits iowait to decrease.
 				return false
 			}
 		}
@@ -192,6 +261,9 @@ func cpuContinuous(history []rawSample, base time.Time, key string, next []uint6
 
 func cpuPercent(current, previous []uint64) map[string]float64 {
 	names := []string{"user", "nice", "system", "idle", "iowait", "irq", "softirq", "steal"}
+	if len(current) != len(names) || len(previous) != len(names) {
+		return nil
+	}
 	var total uint64
 	delta := make([]uint64, len(names))
 	for i := range names {
@@ -220,4 +292,56 @@ func setValue(groups map[string]map[string]uint64, group, key string, value uint
 		groups[group] = make(map[string]uint64)
 	}
 	groups[group][key] = value
+}
+
+func regularSampleInterval(elapsed, expected time.Duration) bool {
+	return elapsed >= expected/2 && elapsed <= expected+expected/2
+}
+
+func counterTimestamp(sample rawSample, group string) time.Time {
+	if at, ok := sample.counterAt[group]; ok {
+		return at
+	}
+	return sample.at
+}
+
+func markCounterSource(sample *rawSample, prefix string, at time.Time) {
+	if sample.counterAt == nil {
+		sample.counterAt = make(map[string]time.Time)
+	}
+	for group := range sample.counters {
+		if strings.HasPrefix(group, prefix) {
+			sample.counterAt[group] = at
+		}
+	}
+}
+
+func sameCounterIdentity(a, b rawSample, group string) bool {
+	current, hasCurrent := a.identities[group]
+	previous, hasPrevious := b.identities[group]
+	if !hasCurrent && !hasPrevious {
+		return true
+	}
+	return hasCurrent && hasPrevious && current != "" && current == previous
+}
+
+func setRateIssue(w *metricWindow, group, field, reason string) {
+	if w.RateIssues[group] == nil {
+		w.RateIssues[group] = map[string]string{}
+	}
+	w.RateIssues[group][field] = reason
+}
+
+func cpuTopologyContinuous(current rawSample, history []rawSample, base time.Time) bool {
+	for i := len(history) - 1; i >= 0 && !history[i].at.Before(base); i-- {
+		if len(current.cpu) != len(history[i].cpu) {
+			return false
+		}
+		for name := range current.cpu {
+			if _, ok := history[i].cpu[name]; !ok {
+				return false
+			}
+		}
+	}
+	return true
 }

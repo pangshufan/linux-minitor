@@ -17,5 +17,8 @@
   "web-user": "monitor",
   "web-password": "",
   "offline-after": "15s",
-  "retention": "168h"
+  "retention": "168h",
+  "retention-1m": "2160h",
+  "retention-5m": "8760h",
+  "retention-1h": "26280h"
 }

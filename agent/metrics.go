@@ -104,6 +104,7 @@ func readMetrics(id uint64) (*metricSnapshot, rawSample) {
 			setValue(s.Gauges, group, "io_in_progress", n)
 		}
 	})
+	markCounterSource(&raw, "disk/", time.Now())
 	readSource(s.Issues, "/proc/net/dev", func(f []string) {
 		if len(f) < 17 || !strings.HasSuffix(f[0], ":") {
 			return
@@ -117,6 +118,19 @@ func readMetrics(id uint64) (*metricSnapshot, rawSample) {
 			}
 		}
 	})
+	markCounterSource(&raw, "net/", time.Now())
+	raw.identities = make(map[string]string)
+	for group := range raw.counters {
+		if !strings.HasPrefix(group, "net/") {
+			continue
+		}
+		name := strings.TrimPrefix(group, "net/")
+		index := firstText("/sys/class/net/" + name + "/ifindex")
+		raw.identities[group] = index
+		if index == "" {
+			s.Issues["network_identity/"+name] = "interface identity unavailable"
+		}
+	}
 	readTCP(s, raw.counters)
 	readSource(s.Issues, "/proc/sys/fs/file-nr", func(f []string) {
 		if len(f) >= 3 {

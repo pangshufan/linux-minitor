@@ -47,6 +47,7 @@ func (a *agent) collectInventory(ctx context.Context, build string) {
 	if info, err := readWindowsMemory(); err == nil {
 		s.Hardware["os_memory_total_bytes"] = info.TotalPhysical
 	}
+	windowsHardwareInventory(s)
 	addresses, addressIssues := networkAddressInventory()
 	for key, value := range addressIssues {
 		s.Issues[key] = value

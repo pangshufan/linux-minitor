@@ -131,6 +131,8 @@ Agent 原样返回 request_id。成功时有 snapshot；失败时有 error，且
 
 - `windows[].requested_ms` 为配置窗口，`elapsed_ms` 为实际跨度。所有速率按累计计数差 / 实际秒数计算；跨重置、缺项或新进程首次出现时，相应速率字段缺失。
 - 窗口 `status=insufficient_samples` 表示尚无足够样本；此时不得把缺失值渲染为 0。`status=ok` 仅代表有可计算的时间跨度，各个字段仍可能缺失。
+- 基础窗口实际跨度超出配置周期的 0.5～1.5 倍时，`status=sampling_gap`，省略 CPU 与速率；非正跨度为 `invalid_interval`。附加长窗口可仍报告端点区间平均值，`sampling_gaps` 标记其中异常采样间隔的个数，不代表已保留短时峰值。
+- `rate_elapsed_ms` 为各计数器组计算速率时使用的实际毫秒数；未独立计时的数据源使用窗口实际跨度。`rate_issues[group][field]` 说明缺失、重置或不连续等原因，`_source` 表示整组异常。`cpu_issue` 可报告 CPU 拓扑变化。历史接口透传这些字段，并以 `window_status` 返回窗口状态。旧版本可能不提供这些可选字段。
 - windows[0] 始终为 sample-interval 的基础窗口，额外窗口按配置顺序出现；消费者应按 requested_ms 查找，避免固定第二项就是 30s。
 - 整机 CPU 为 `cpu_percent.cpu.busy`，0–100%；`cpu0/cpu1/...` 为单核。busy = 100 - idle - iowait，guest 不重复计入总量。其他分类包括 user/nice/system/irq/softirq/steal。
 - memory_bytes 使用字节，used = total - MemAvailable；swap_used = swap_total - swap_free。可用内存来源由 memory_available_source 标识，不应自行等同为 MemFree。
@@ -270,7 +272,7 @@ inventory_json 顶层字段：host_id、collected_at、system、hardware、block
 | hardware.cpu | 型号、可见逻辑 CPU / 核 / 插槽、在线列表等，按能力提供 |
 | hardware.dmi / memory_devices / network_interfaces | 厂商机型序列号、DIMM、网卡和驱动等 |
 
-`hardware.network_interfaces[].addresses` 为该网卡配置的 IPv4/IPv6 地址数组，保留 CIDR 子网前缀，例如 `["10.181.21.20/24", "2001:db8::20/64"]`。Linux 与 Windows Agent 均提供，包含回环和链路本地地址。空数组表示网卡没有配置地址；字段缺失表示旧版 Agent 或采集失败，应结合 `issues` 判断。地址随 inventory 的采集周期更新，不代表公网出口地址或当前连接的远端地址。Server 列表从该字段去重提取主机 IP，并省略回环、链路本地、组播和未指定地址；网卡详情保留全部地址。
+`hardware.network_interfaces[].addresses` 为该网卡配置的 IPv4/IPv6 地址数组，保留 CIDR 子网前缀，例如 `["192.0.2.20/24", "2001:db8::20/64"]`。Linux 与 Windows Agent 均提供，包含回环和链路本地地址。空数组表示网卡没有配置地址；字段缺失表示旧版 Agent 或采集失败，应结合 `issues` 判断。地址随 inventory 的采集周期更新，不代表公网出口地址或当前连接的远端地址。Server 列表从该字段去重提取主机 IP，并省略回环、链路本地、组播和未指定地址；网卡详情保留全部地址。
 | block_devices | 以 major:minor 为键，含 path/name/kind/size_bytes、parents、型号序列号、分区表、分区类型和内容签名等 |
 | block_devices[].parents | 指向该块设备的底层设备，不是挂载点路径 |
 | unpartitioned | 磁盘未划分空间，bytes 总量与 regions；regions 的 end_sector_inclusive 为包含末端扇区 |
@@ -425,7 +427,7 @@ Linux 的 `windows[].rates["disk/<major>:<minor>/<name>"]` 增加以下派生指
 | `avg_queue_depth` | 加权 I/O 时间增量 / 实际窗口毫秒数 |
 | `read_await_ms` / `write_await_ms` | 读/写完成耗时增量除以相应完成次数，单位 ms；完成次数为零时字段缺失 |
 
-这些指标来自 `/proc/diskstats`；util% 对并行设备不等于性能上限，不能仅凭此值判断饱和。Windows 首版未提供这些字段。
+这些指标来自 `/proc/diskstats`；util% 对并行设备不等于性能上限，不能仅凭此值判断饱和。Windows 使用下面的独立设备分组和原生计数器口径。
 
 
 ## Windows 整机 CPU 口径与来源
@@ -437,3 +439,68 @@ Linux 的 `windows[].rates["disk/<major>:<minor>/<name>"]` 增加以下派生指
 `busy` 的定义应结合每个窗口的 `cpu_selection.actual` 理解，不能在切换口径前后直接做连续趋势或跨口径聚合。旧版 Windows Agent 没有 cpu_selection，使用 GetSystemTimes 的时间口径。进程和服务的 cpu_percent 仍按单核 100% 计算，与整机指标分开解释。
 
 Server 历史 API 增加 `cpu_selection`、`cpu_time_percent`、`cpu_utility_percent`，列表摘要增加 `cpu_selection`。自动策略和手动覆盖方式见安装说明。
+
+
+## Windows 磁盘性能字段
+
+`windows[].rates["disk/windows/physical/<PDH实例名>"]` 表示物理磁盘性能实例，`disk/windows/logical/<PDH实例名>` 表示逻辑卷性能实例。例如物理实例 `0 C:`、逻辑实例 `C:`。保留 PDH 实例名作为不透明标识；实例名变化后视作新分组。`_Total` 聚合实例不上传，物理磁盘和逻辑卷不得重复累加。
+
+| 字段 | PDH 英文计数器 | 输出单位 |
+| --- | --- | --- |
+| `read_bytes` / `write_bytes` | Disk Read Bytes/sec / Disk Write Bytes/sec | byte/s |
+| `reads` / `writes` | Disk Reads/sec / Disk Writes/sec | 次/s |
+| `read_await_ms` / `write_await_ms` | Avg. Disk sec/Read / Avg. Disk sec/Write | ms，原生秒值乘 1000 |
+| `avg_queue_depth` | Avg. Disk Queue Length | 平均排队/进行中的请求数 |
+| `util_percent` | 100 − % Idle Time | 0–100% |
+
+基于 `PdhGetRawCounterArrayW` 获取各实例原始值，通过 `PdhCalculateCounterFromRawValue` 按相应计数器类型计算窗口值。长窗口使用原始端点，不是短窗口延迟或百分比的算术平均；PDH 时间基准参与原生计算。`rate_elapsed_ms` 使用原始读数 FILETIME 时间戳跨度，仅作为实际窗口信息，不能用它重新解释所有 PDH 计数器公式。无完成 I/O 时不输出延迟，不报告 Linux 特有的 `io_time_ms`、`weighted_io_time_ms`。权限或计数器故障经 `issues`、`rate_issues` 报告，首帧或中间缺样不伪造零值。Server 历史 API 复用相同分组和字段，不需要协议或数据库迁移。
+
+
+## Windows 提交内存、页面文件、GPU 与硬件清单
+
+以下是可选扩展字段，旧 Agent 可缺失；原有协议及数据库表不变。
+
+| 位置 | 字段 | 单位 / 语义 |
+| --- | --- | --- |
+| `memory_bytes` | `commit_used`, `commit_limit`, `commit_available`, `commit_peak` | 系统提交内存，byte，当前状态及启动以来峰值 |
+| `memory_bytes` | `pagefile_total`, `pagefile_used`, `pagefile_peak_sum` | 页面文件当前总量/占用、各文件峰值之和，byte |
+| `page_files[]` | `name`, `total_bytes`, `used_bytes`, `peak_bytes` | 每个页面文件的当前状态，不是计算窗口平均值 |
+| `windows[].rates.vm` | `pages_input`, `pages_output` | 页/s，实际计算窗口；输入包含文件后备页 |
+| `windows[].rates.vm` | `page_reads`, `page_writes` | 换页相关 I/O 次/s，不是页数 |
+| `gpu_info[group]` | `source`, `adapter_key` 或 `uuid`, `window`, 可选 `name`, `pci_bus_id` | 来源、关联标识和采样窗口说明 |
+| `gauges[group]` | `dedicated_used_bytes`, `shared_used_bytes` | GPU 当前显存使用量，byte |
+| `windows[].rates[group]` | `engine_<编号>_<类型>`, `busy_percent` | GPU 引擎百分比及最忙引擎百分比，0–100 |
+| `windows[].rates[process.key]` | `gpu_percent`, `gpu_<适配器/节点>_engine_*` | 已监控进程的最忙 GPU 引擎及引擎细项 |
+| `gauges[process.key]` | `gpu_dedicated_used_bytes`, `gpu_shared_used_bytes` | 已监控进程跨适配器 GPU 内存合计，驱动统计口径 |
+
+Windows PDH GPU 分组为 `gpu/windows/<LUID高32位-低32位>/phys_<节点>`。LUID 用两个 8 位小写十六进制数表示；清单 `hardware.gpus[].key` 不含物理节点后缀。同一物理引擎跨进程求和后再取各引擎最大值作为主指标，不跨卡/引擎直接求和。没有有效基线、实例退出或数据不完整时省略主指标，并在 `rate_issues` 报告；未取得 GPU 实例不代表空闲。
+
+可选 NVML 分组为 `gpu/nvidia/<UUID>`，`gpu_info[group].source=nvidia_nvml`、`window=driver_defined`。`gauges[group]` 可包含 `gpu_percent`、`memory_controller_percent`、`dedicated_total_bytes`、`dedicated_used_bytes`、`dedicated_free_bytes`、`temperature_celsius`、`power_milliwatts`、`graphics_clock_mhz`、`memory_clock_mhz`、`fan_percent`、`pcie_tx_kb_per_second`、`pcie_rx_kb_per_second`、`pcie_link_generation`、`pcie_link_width`、`ecc_corrected_total`、`ecc_uncorrected_total`。保留原生单位与内部采样窗口；ECC 是设备累计计数，不能直接作为速率。各单项可能不支持，缺失不等于零，不能将 NVML 利用率与 PDH 长窗口平均混为同一口径。
+
+硬件清单复用 `hardware.dmi`、`hardware.cpu`、`hardware.memory_devices`，新增 `memory_arrays`、`memory_slots_total`、`system_slots`、`gpus`、`pci_devices`；`system.firmware_mode` 为 BIOS/UEFI。内存条的 `size_bytes` 是容量，`configured_speed_mts` 为固件报告的配置速率，`populated=false` 表示明确的空槽，未知信息省略。PCI/PCIe 设备可包含实例 ID、设备描述、位置路径、当前/最大链路速率编码与宽度、驱动版本；速率编码 1～6 对应 2.5/5/8/16/32/64 GT/s。GPU 的 `pci_candidates` 为候选关系，不能当成已确认的一一映射。专用显存容量使用 SIZE_T，不依赖可能截断大显存的 Win32_VideoController.AdapterRAM。
+
+历史 API 增加 `commit_percent`、`pagefile_percent`、`memory_bytes`、`page_files`、`gpu_info`、`gauges`。页面文件容量为零时百分比缺失；Windows 不写入 Linux `swap_*`。历史 `gauges` 只保留 GPU 分组和请求的选定进程分组；设备引擎速率仍随 `window_ms` 选择，当前状态值与 NVML 内部采样值不因此重新平均。
+
+## Agent 版本、能力与上报周期峰值
+
+新增字段在 Snapshot.metrics_json 内，沿用现有 gRPC 协议。接收方应容忍旧版缺失字段及将来新增的能力键。Web 主机列表中的 agent 来自最新落库快照。
+
+- agent.version、git_commit、built_at、platform 记录版本、源码提交、UTC 编译时间及目标平台。GitHub 构建注入标签或开发版本。手动构建未注入时版本为 dev，无法确定的字段为 unknown。
+- capabilities 以采集项为键。state 可为 ok、permission_denied、unsupported_os、not_configured、warming_up、failed、unavailable。reason 可选。状态依据基础窗口判断，其他计算窗口独立查看 windows[].status。没有能力清单的旧版本标为未上报，不能据此判定权限不足。
+- peaks 按资源键、指标键两级组织，每项含 max、at、count，分别是峰值、Agent 采集时间及有效观测数。system 下含 cpu_percent 和 memory_percent，其他组按 rates 的键和单位记录。取基础窗口有效样本，计数器预热与异常间隔不作为速率样本。0 是有效值。可用资源最多跟踪 2048 组，断线重连不补历史，人工查询不消耗统计。峰值随推送发送，不改变 windows 中的即时值。
+- 例子 `metrics.peaks.system.cpu_percent.max` 为本次推送周期观测到的 CPU 峰值。1 秒采样、30 秒推送时为有效 1 秒窗口中的最大值。短于采样间隔的尖峰仍可能被平滑。
+
+## 网络连续分段均值
+
+默认 1 秒基础采样配合 `windows=5s,30s`。Agent 在每次采样后更新滚动结果，推送时 `windows[].rates[网卡键]` 提供以该次采样为终点的速率。CPU、磁盘、服务和进程沿用各自窗口内的消耗量或累计计数差，容量类瞬时读数保持原语义。
+
+另在 `metrics.network_averages[网卡键]` 传递上次推送后已完成的各档连续区间。同一档的相邻区间共用端点，不重叠。各档独立计时。稳定采样时 30 秒内包含 6 个 5 秒段和 1 个 30 秒段，调度、启动预热和推送边界会影响单次携带的段数。
+
+```json
+{"network_averages":{"net/eth0":[{"window_ms":5000,"end_ms":1800000000000,"elapsed_ms":5001.25,"rx_bytes":2000,"tx_bytes":0}]}}
+```
+
+- `window_ms` 为目标时长，`end_ms` 为 Agent 区间结束 Unix 毫秒，`elapsed_ms` 为网卡计数器两次读取的实际间隔。两个收发字段的单位均为 B/s，按累计字节差除以实际秒数计算。
+- 仅网卡分段随推送批量发送。手动查询不消耗待发区间。断线重连丢弃未发记录，失败不补发。采样中断会重建基线。计数器缺失、重置或网卡身份变化时省略无效方向，零值表示确实没有流量。
+- 每份上报最多 32768 条分段记录，按所有网卡和窗口合计。超过时标记 `network_averages_truncated=true`。可缩短推送周期减少每批记录数。
+- 历史接口 `view=dashboard&network=net%2Feth0` 按网卡返回，基础窗口带全部附加档，指定附加窗口只带匹配档。分段随明细保留。长期汇总中的收发速率沿用各滚动窗口在推送时的值。

@@ -1,5 +1,5 @@
 {
-  "server": "10.181.21.20:8443",
+  "server": "monitor.example.com:8443",
   "host-id": "linux-node",
   "tls-enabled": true,
   "tls-cert": "config/agent.crt",
@@ -7,7 +7,7 @@
   "tls-ca": "config/ca.crt",
   "auth-token": "",
   "sample-interval": "1s",
-  "windows": "30s",
+  "windows": "5s,30s",
   "inventory-interval": "5m",
   "filesystem-interval": "15s",
   "push-interval": "30s",

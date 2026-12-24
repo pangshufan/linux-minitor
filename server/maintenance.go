@@ -10,14 +10,23 @@ import (
 )
 
 func (s *store) prune(ctx context.Context, before time.Time) error {
-	if _, err := s.exec(ctx, "DELETE FROM samples WHERE received_ms < ?", before.UnixMilli()); err != nil {
-		return err
+	for i, step := range steps {
+		if age := s.policy.retention[i]; age > 0 {
+			if _, err := s.exec(ctx, "DELETE FROM metric_rollups WHERE step_ms=? AND bucket_ms<?", step, time.Now().Add(-age).UnixMilli()); err != nil {
+				return err
+			}
+		}
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
+	for _, table := range []string{"metrics_resource", "metrics_system", "samples"} {
+		if _, err := s.execTx(tx, ctx, "DELETE FROM "+table+" WHERE received_ms < ?", before.UnixMilli()); err != nil {
+			return err
+		}
+	}
 	if s.postgres {
 		// A snapshot can begin referencing an existing version while pruning runs.
 		if _, err := tx.ExecContext(ctx, "LOCK TABLE hosts IN SHARE ROW EXCLUSIVE MODE"); err != nil {
@@ -125,7 +134,7 @@ func (s *store) retire(ctx context.Context, id string, now time.Time) error {
 			return err
 		}
 	}
-	for _, statement := range []string{"DELETE FROM samples WHERE host_id=?", "DELETE FROM inventories WHERE host_id=?"} {
+	for _, statement := range []string{"DELETE FROM metric_dirty WHERE host_id=?", "DELETE FROM metric_rollups WHERE host_id=?", "DELETE FROM metrics_resource WHERE host_id=?", "DELETE FROM metrics_system WHERE host_id=?", "DELETE FROM samples WHERE host_id=?", "DELETE FROM inventories WHERE host_id=?"} {
 		if _, err := s.execTx(tx, ctx, statement, id); err != nil {
 			return err
 		}

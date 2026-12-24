@@ -106,10 +106,18 @@ func (a *agent) stream(parent context.Context, c config, client protocol.Monitor
 	defer heartbeat.Stop()
 	defer push.Stop()
 
+	a.reportMu.Lock()
+	a.peaks = nil
+	a.segments = networkSegments{}
+	// A new stream may use the latest fresh counter reading as its baseline.
+	if latest := a.metrics.Load(); latest != nil && time.Since(latest.CollectedAt) <= c.sample {
+		a.segments.observe(latest)
+	}
+	a.reportMu.Unlock()
 	var lastInventory *inventorySnapshot
 	sendSnapshot := func() error {
 		inventory := a.inventory.Load()
-		snapshot, err := a.snapshot(true, inventory, inventory != lastInventory)
+		snapshot, err := a.snapshot(true, inventory, inventory != lastInventory, true)
 		if err != nil {
 			return err
 		}
@@ -158,12 +166,12 @@ func (a *agent) query(query *protocol.Query) *protocol.QueryResult {
 	var err error
 	switch query.Kind {
 	case protocol.Query_KIND_LATEST:
-		result.Snapshot, err = a.snapshot(true, nil, false)
+		result.Snapshot, err = a.snapshot(true, nil, false, false)
 		if err == nil && len(result.Snapshot.MetricsJson) == 0 {
 			err = errors.New("metrics are warming up")
 		}
 	case protocol.Query_KIND_INVENTORY:
-		result.Snapshot, err = a.snapshot(false, a.inventory.Load(), true)
+		result.Snapshot, err = a.snapshot(false, a.inventory.Load(), true, false)
 		if err == nil && len(result.Snapshot.InventoryJson) == 0 {
 			err = errors.New("inventory is warming up")
 		}
@@ -176,11 +184,15 @@ func (a *agent) query(query *protocol.Query) *protocol.QueryResult {
 	return result
 }
 
-func (a *agent) snapshot(latest bool, inventory *inventorySnapshot, includeInventory bool) (*protocol.Snapshot, error) {
+func (a *agent) snapshot(latest bool, inventory *inventorySnapshot, includeInventory, push bool) (*protocol.Snapshot, error) {
 	s := new(protocol.Snapshot)
 	var err error
 	if latest {
-		if metrics := a.metrics.Load(); metrics != nil {
+		metrics := a.metrics.Load()
+		if push {
+			metrics = a.reportSample()
+		}
+		if metrics != nil {
 			s.MetricsJson, err = json.Marshal(metrics)
 			if err != nil {
 				return nil, err

@@ -12,6 +12,7 @@
 <body>
   <header class="top"><a href="/" class="brand"><span class="brand-mark" aria-hidden="true">M</span><span>MONITOR<small>基础设施监控</small></span></a><span class="nav-caption">工作空间</span><nav aria-label="主导航"><a href="/" aria-current="page"><span aria-hidden="true">▦</span>服务器总览</a><a href="/alerts.html"><span aria-hidden="true">◉</span>告警中心</a><a href="/agent-certificates.html"><span aria-hidden="true">◇</span>证书管理</a></nav><label class="theme-control"><span aria-hidden="true">◐</span><span class="sr-only">页面主题</span><select data-theme-select aria-label="页面主题"><option value="light">浅色</option><option value="dark">深色</option><option value="system">跟随系统</option></select></label><div class="sidebar-note"><span class="status-dot"></span> 系统监控工作台<small>Linux &amp; Windows</small></div></header>
   <main>
+    <p id="error" role="alert"></p>
     <section id="fleet">
       <div class="heading page-heading"><div><p class="eyebrow">INFRASTRUCTURE / OVERVIEW</p><h1>服务器总览</h1><p class="muted">主机状态、资源利用与网络配置，一处掌握。</p></div><div class="refresh-stamp"><span class="status-dot"></span> 每 5 秒刷新 <span id="fleet-updated"></span></div></div>
       <div id="fleet-stats" class="fleet-stats"></div>
@@ -27,9 +28,17 @@
         <div class="actions"><button id="live-inventory" type="button">查询配置</button><button id="live-metrics" type="button" class="primary">查询最新指标</button></div>
       </div>
       <p id="live-message" class="muted" role="status"></p>
+      <details class="panel"><summary id="agent-build">Agent 版本与采集能力</summary>
+        <p class="muted" id="agent-meta"></p><div class="scroll" id="agent-capabilities"></div>
+      </details>
       <div id="cards" class="cards"></div>
       <section class="dashboard-section">
         <div class="heading"><div><p class="eyebrow">SYSTEM PERFORMANCE</p><h2>系统资源 Dashboard</h2><p id="dashboard-note" class="muted"></p></div><div class="actions"><label>计算窗口 <select id="window"><option value="">基础窗口</option></select></label><label>范围 <select id="range"><option value="1h">最近 1 小时</option><option value="6h">最近 6 小时</option><option value="24h">最近 24 小时</option></select></label><label>磁盘 <select id="dashboard-disk"></select></label><label>网卡 <select id="dashboard-net"></select></label></div></div>
+        <div class="panel" id="window-comparison" hidden>
+          <h3>最新窗口对比</h3>
+          <p class="muted" id="window-summary"></p>
+          <div class="scroll" id="window-rates"></div>
+        </div>
         <div id="system-dashboard" class="dashboard-grid"></div>
         <p class="metric-explanation">磁盘 util% 为采样窗口内设备忙碌时间占比；应结合 IOPS、平均队列和读写延迟判断瓶颈，多队列 SSD / RAID 的 util% 不能单独代表吞吐上限。</p>
       </section>
@@ -51,9 +60,13 @@
       <section class="panel"><h2>磁盘、分区与映射</h2><div id="disks" class="scroll"></div></section>
       <section class="panel"><h2>LVM 卷组与逻辑卷</h2><div id="lvm" class="scroll"></div></section>
       <section class="panel"><div class="section-heading"><h2>网络接口</h2><p class="muted">IPv4 / IPv6 地址及子网前缀 · 包含回环和链路本地地址</p></div><div id="interfaces" class="scroll"></div></section>
-      <section class="panel"><h2>内存插槽</h2><div id="hardware" class="scroll"></div></section>
+      <section class="panel"><h2>内存插槽</h2><p id="memory-slots-note" class="muted"></p><div id="hardware" class="scroll"></div></section>
+      <section id="virtual-memory-panel" class="panel"><h2>Windows 提交内存与页面文件</h2><p id="virtual-memory-note" class="muted"></p><div id="virtual-memory" class="scroll"></div><div id="page-files" class="scroll"></div></section>
+      <section class="panel"><h2>GPU 硬件</h2><div id="gpu-hardware" class="scroll"></div></section>
+      <section class="panel"><h2>GPU Dashboard</h2><p id="gpu-note" class="muted"></p><div id="gpu-dashboard" class="dashboard-grid"></div></section>
+      <section class="panel"><h2>PCI / PCIe 设备</h2><div id="pci-devices" class="scroll"></div><div id="pci-slots" class="scroll"></div></section>
+      <section class="panel"><h2>硬件与指标采集状态</h2><div id="collection-issues" class="scroll"></div></section>
     </section>
-    <p id="error" role="alert"></p>
   </main>
 </body>
 </html>

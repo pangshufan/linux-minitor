@@ -19,6 +19,7 @@ import (
 )
 
 type store struct {
+	policy   storagePolicy
 	db       *sql.DB
 	postgres bool
 	alerts   *alertEngine
@@ -80,7 +81,7 @@ func openDatabase(driver, dsn string) (*store, error) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	ddl := schema
+	ddl := schema + projectionDDL
 	if pg {
 		ddl = ddl[strings.Index(ddl, "CREATE TABLE"):]
 		ddl = strings.ReplaceAll(strings.ReplaceAll(ddl, "INTEGER", "BIGINT"), "BLOB", "BYTEA")
@@ -218,6 +219,9 @@ func (s *store) save(ctx context.Context, id, run string, snap *protocol.Snapsho
 		if count, err := res.RowsAffected(); err != nil {
 			return err
 		} else if count > 0 {
+			if err := s.project(ctx, tx, projectionKey{id, run, metric.SampleID, now.UnixMilli()}, snap.MetricsJson, fsPayload); err != nil {
+				return fmt.Errorf("project sample: %w", err)
+			}
 			updated, err := s.execTx(tx, ctx, `UPDATE hosts SET run_id=?, sample_id=?, latest_ms=?, metrics=?, filesystems=COALESCE(?,filesystems)
 				WHERE host_id=? AND (run_id<>? OR sample_id<?)`, run, metric.SampleID, now.UnixMilli(),
 				snap.MetricsJson, fsPayload, id, run, metric.SampleID)
@@ -287,28 +291,46 @@ func (s *store) hosts(ctx context.Context, id string) ([]hostRecord, error) {
 }
 
 type historyPoint struct {
-	CPUSelection     json.RawMessage               `json:"cpu_selection,omitempty"`
-	CPUTime          *float64                      `json:"cpu_time_percent,omitempty"`
-	CPUUtility       *float64                      `json:"cpu_utility_percent,omitempty"`
-	Processes        json.RawMessage               `json:"processes,omitempty"`
-	IOWait           *float64                      `json:"iowait_percent"`
-	Services         json.RawMessage               `json:"services,omitempty"`
-	ServiceStatus    map[string]map[string]string  `json:"service_status,omitempty"`
-	CollectedAt      string                        `json:"collected_at"`
-	ReceivedMS       int64                         `json:"received_ms"`
-	CPU              *float64                      `json:"cpu_percent"`
-	Memory           *float64                      `json:"memory_percent"`
-	Swap             *float64                      `json:"swap_percent"`
-	WindowMS         float64                       `json:"window_ms"`
-	ActualWindowMS   float64                       `json:"elapsed_ms"`
-	Rates            map[string]map[string]float64 `json:"rates,omitempty"`
-	Filesystems      json.RawMessage               `json:"filesystems,omitempty"`
-	InventoryVersion string                        `json:"inventory_version,omitempty"`
+	NetworkAverages   map[string][]protocol.NetworkAverage `json:"network_averages,omitempty"`
+	AveragesTruncated bool                                 `json:"network_averages_truncated,omitempty"`
+	Peaks             map[string]map[string]peakValue      `json:"peaks,omitempty"`
+	MemoryBytes       map[string]uint64                    `json:"memory_bytes,omitempty"`
+	Commit            *float64                             `json:"commit_percent,omitempty"`
+	PageFile          *float64                             `json:"pagefile_percent,omitempty"`
+	PageFiles         json.RawMessage                      `json:"page_files,omitempty"`
+	GPUInfo           json.RawMessage                      `json:"gpu_info,omitempty"`
+	Gauges            map[string]map[string]uint64         `json:"gauges,omitempty"`
+	WindowStatus      string                               `json:"window_status,omitempty"`
+	SamplingGaps      int                                  `json:"sampling_gaps,omitempty"`
+	CPUIssue          string                               `json:"cpu_issue,omitempty"`
+	RateElapsedMS     map[string]float64                   `json:"rate_elapsed_ms,omitempty"`
+	RateIssues        map[string]map[string]string         `json:"rate_issues,omitempty"`
+	CPUSelection      json.RawMessage                      `json:"cpu_selection,omitempty"`
+	CPUTime           *float64                             `json:"cpu_time_percent,omitempty"`
+	CPUUtility        *float64                             `json:"cpu_utility_percent,omitempty"`
+	Processes         json.RawMessage                      `json:"processes,omitempty"`
+	IOWait            *float64                             `json:"iowait_percent"`
+	Services          json.RawMessage                      `json:"services,omitempty"`
+	ServiceStatus     map[string]map[string]string         `json:"service_status,omitempty"`
+	CollectedAt       string                               `json:"collected_at"`
+	ReceivedMS        int64                                `json:"received_ms"`
+	CPU               *float64                             `json:"cpu_percent"`
+	Memory            *float64                             `json:"memory_percent"`
+	Swap              *float64                             `json:"swap_percent"`
+	WindowMS          float64                              `json:"window_ms"`
+	ActualWindowMS    float64                              `json:"elapsed_ms"`
+	Rates             map[string]map[string]float64        `json:"rates,omitempty"`
+	Filesystems       json.RawMessage                      `json:"filesystems,omitempty"`
+	InventoryVersion  string                               `json:"inventory_version,omitempty"`
 }
 
 func (s *store) history(ctx context.Context, id string, since time.Time, windowMS float64, processKeys ...string) ([]historyPoint, error) {
+	return s.historyPage(ctx, id, since, windowMS, 1<<63-1, 3000, 0, processKeys...)
+}
+
+func (s *store) historyPage(ctx context.Context, id string, since time.Time, windowMS float64, until int64, limit, offset int, processKeys ...string) ([]historyPoint, error) {
 	rows, err := s.query(ctx, `SELECT collected_at,received_ms,inventory_version,metrics,filesystems FROM samples
-		WHERE host_id=? AND received_ms>=? ORDER BY received_ms DESC, collected_at DESC, run_id DESC, sample_id DESC LIMIT 3000`, id, since.UnixMilli())
+		WHERE host_id=? AND received_ms>=? AND received_ms<=? ORDER BY received_ms DESC, collected_at DESC, run_id DESC, sample_id DESC LIMIT ? OFFSET ?`, id, since.UnixMilli(), until, limit, offset)
 	if err != nil {
 		return nil, err
 	}
@@ -321,12 +343,23 @@ func (s *store) history(ctx context.Context, id string, since time.Time, windowM
 			return nil, err
 		}
 		var sample struct {
-			Processes struct {
+			NetworkAverages   map[string][]protocol.NetworkAverage `json:"network_averages"`
+			AveragesTruncated bool                                 `json:"network_averages_truncated"`
+			Peaks             map[string]map[string]peakValue      `json:"peaks"`
+			PageFiles         json.RawMessage                      `json:"page_files"`
+			GPUInfo           json.RawMessage                      `json:"gpu_info"`
+			Gauges            map[string]map[string]uint64         `json:"gauges"`
+			Processes         struct {
 				Services json.RawMessage   `json:"services"`
 				Items    []json.RawMessage `json:"items"`
 			} `json:"processes"`
 			Memory  map[string]uint64 `json:"memory_bytes"`
 			Windows []struct {
+				Status        string                        `json:"status"`
+				SamplingGaps  int                           `json:"sampling_gaps"`
+				CPUIssue      string                        `json:"cpu_issue"`
+				RateElapsedMS map[string]float64            `json:"rate_elapsed_ms"`
+				RateIssues    map[string]map[string]string  `json:"rate_issues"`
 				CPUSelection  json.RawMessage               `json:"cpu_selection"`
 				ServiceStatus map[string]map[string]string  `json:"service_status"`
 				Requested     float64                       `json:"requested_ms"`
@@ -339,10 +372,30 @@ func (s *store) history(ctx context.Context, id string, since time.Time, windowM
 			return nil, fmt.Errorf("stored metrics: %w", err)
 		}
 		p.WindowMS = windowMS
+		p.AveragesTruncated = sample.AveragesTruncated
+		p.NetworkAverages = sample.NetworkAverages
+		if len(sample.Windows) > 0 && (windowMS == 0 || sample.Windows[0].Requested == windowMS) {
+			p.Peaks = sample.Peaks
+		} else if windowMS != 0 {
+			for key, segments := range p.NetworkAverages {
+				kept := segments[:0]
+				for _, avg := range segments {
+					if avg.WindowMS == windowMS {
+						kept = append(kept, avg)
+					}
+				}
+				if len(kept) == 0 {
+					delete(p.NetworkAverages, key)
+				} else {
+					p.NetworkAverages[key] = kept
+				}
+			}
+		}
 		for _, w := range sample.Windows {
 			if p.WindowMS != 0 && w.Requested != p.WindowMS {
 				continue
 			}
+			p.WindowStatus, p.SamplingGaps, p.CPUIssue, p.RateElapsedMS, p.RateIssues = w.Status, w.SamplingGaps, w.CPUIssue, w.RateElapsedMS, w.RateIssues
 			p.CPUSelection = w.CPUSelection
 			if n, ok := w.CPU["cpu"]["time_busy"]; ok {
 				p.CPUTime = &n
@@ -386,6 +439,15 @@ func (s *store) history(ctx context.Context, id string, since time.Time, windowM
 		p.Services = sample.Processes.Services
 		p.Memory = utilization(sample.Memory, "used", "total")
 		p.Swap = utilization(sample.Memory, "swap_used", "swap_total")
+		p.Commit = utilization(sample.Memory, "commit_used", "commit_limit")
+		p.PageFile = utilization(sample.Memory, "pagefile_used", "pagefile_total")
+		p.MemoryBytes, p.PageFiles, p.GPUInfo = sample.Memory, sample.PageFiles, sample.GPUInfo
+		p.Gauges = map[string]map[string]uint64{}
+		for key, values := range sample.Gauges {
+			if strings.HasPrefix(key, "gpu/") || (len(processKeys) > 0 && key == processKeys[0]) {
+				p.Gauges[key] = values
+			}
+		}
 		p.Filesystems = fs
 		points = append(points, p)
 	}

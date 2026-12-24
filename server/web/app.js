@@ -58,8 +58,14 @@ function badge(online, state) {
 let fleet = [], host = null, detail = null, liveMetrics = null, liveInventory = null, points = [];
 let epoch = 0, historyRange = '', historyWindow = '', historyFetched = 0, historyProcess = '', nextRefresh;
 
+let historyClockOffset = 0;
+function historyNow() { return Date.now() + historyClockOffset; }
+
 async function api(path, options) {
   const response = await fetch(path, options);
+  // History is timestamped by Server, not by the browser's local clock.
+  const serverDate = Date.parse(response.headers?.get?.('Date'));
+  if (Number.isFinite(serverDate)) historyClockOffset = serverDate - Date.now();
   const result = await response.json();
   if (response.status === 401) { goToLogin(); throw Error('登录已过期'); }
   if (!response.ok) throw Error(result.error || '请求失败');
@@ -119,7 +125,7 @@ function renderFleet() {
     const ident = node('div', undefined, 'host-identity');
     const mark = node('span', h.os?.toLowerCase().includes('windows') ? 'W' : 'L', 'host-icon');
     const info = node('div');
-    info.append(link, node('div', [h.os, h.architecture].filter(Boolean).join(' · '), 'host-os'));
+    info.append(link, node('div', [h.os, h.architecture, h.agent?.version ? 'Agent '+h.agent.version : 'Agent 版本未上报'].filter(Boolean).join(' · '), 'host-os'));
     ident.append(mark, info);
     return row([ident, node('code', h.host_id, 'host-id'), addressList(h.ip_addresses),
       badge(h.online, h.collection_status), resourceMeter(h.cpu_percent, h.cpu_selection?.actual === "utility" ? "性能利用率" : h.cpu_selection?.actual === "time" ? "时间占用率" : null), resourceMeter(h.memory_percent),
@@ -160,7 +166,7 @@ function renderDetail() {
     select.dataset.windows = windowList;
     const base = windows[0] ? '基础窗口（' + windows[0].requested_ms / 1000 + ' 秒）' : '基础窗口';
     select.replaceChildren(new Option(base, ''), ...options.map(value =>
-      new Option(Number(value) / 1000 + ' 秒', value)));
+      new Option(Number(value) / 1000 + ' 秒滚动均值', value)));
     select.value = options.includes(selected) ? selected : '';
   }
   const primary = select.value ? windows.find(w => w.requested_ms === Number(select.value)) : windows[0];
@@ -173,7 +179,7 @@ function renderDetail() {
     document.createTextNode('  ' + detail.host_id + ' · ' + (statusText[detail.collection_status] ?? '') + ' · 指标采集于 ' + date(metrics.collected_at)));
   const cards = [
     [primary?.cpu_selection?.actual === 'utility' ? 'CPU · 性能利用率' : primary?.cpu_selection?.actual === 'time' ? 'CPU · 时间占用率' : 'CPU', percent(cpu)], ['内存', percent(ratio(memory.used, memory.total))],
-    ['Swap', percent(ratio(memory.swap_used, memory.swap_total))],
+    ...(windowsHost ? [['提交内存',percent(ratio(memory.commit_used,memory.commit_limit))],['页面文件',memory.pagefile_total===0 ? '未配置' : percent(ratio(memory.pagefile_used,memory.pagefile_total))]] : [['Swap', percent(ratio(memory.swap_used, memory.swap_total))]]),
     [windowsHost ? '系统卷已用' : '根分区已用', percent(ratio(root?.used_bytes, root?.total_bytes))],
     ['运行时长', Number.isFinite(metrics.uptime_seconds) ? (metrics.uptime_seconds / 86400).toFixed(1) + ' 天' : dash]
   ];
@@ -195,7 +201,7 @@ function renderDetail() {
     ['本次 Agent 连接', date(detail.connected_ms)], ['最近配置采集', date(liveInventory?.collected_at ?? detail.inventory_ms)],
     ['发行版', system.pretty_name], ['内核', system.kernel_release], ['架构', system.architecture],
     ['厂商与机型', [hardware.dmi?.sys_vendor, hardware.dmi?.product_name].filter(Boolean).join(' ') || dash],
-    ['BIOS / UEFI', hardware.dmi?.bios_version], ['整机序列号', hardware.dmi?.product_serial],
+    ['BIOS / UEFI', [hardware.dmi?.bios_vendor,hardware.dmi?.bios_version,hardware.dmi?.bios_date].filter(Boolean).join(' · ')], ['启动固件模式',system.firmware_mode], ['主板', [hardware.dmi?.board_vendor,hardware.dmi?.board_name].filter(Boolean).join(' · ')], ['整机序列号', hardware.dmi?.product_serial],
     ['CPU 型号', hardware.cpu?.model], ['物理插槽 / 核', (hardware.cpu?.packages_visible ?? dash) + ' / ' + (hardware.cpu?.cores_visible ?? dash)],
     ['逻辑 CPU', hardware.cpu?.logical_cpus_visible], ['系统内存总量', byte(hardware.os_memory_total_bytes ?? memory.total)]
   ]));
@@ -203,7 +209,7 @@ function renderDetail() {
   table('rates', ['类型', '设备', '读取 / 接收', '写入 / 发送', '读 IOPS', '写 IOPS'],
     Object.entries(primary?.rates ?? {}).filter(([k]) => k.startsWith('disk/') || k.startsWith('net/')).sort().map(([k, v]) => {
       const disk = k.startsWith('disk/');
-      return [disk ? '磁盘' : '网卡', k.split('/').at(-1), byteRate(v[disk ? 'read_bytes' : 'rx_bytes']),
+      return [disk ? '磁盘' : '网卡', disk ? diskLabel(k) : k.split('/').pop(), byteRate(v[disk ? 'read_bytes' : 'rx_bytes']),
         byteRate(v[disk ? 'write_bytes' : 'tx_bytes']), Number.isFinite(v.reads) ? v.reads.toFixed(1) : dash,
         Number.isFinite(v.writes) ? v.writes.toFixed(1) : dash];
     }));
@@ -231,8 +237,10 @@ function renderDetail() {
     })
   ];
   table('lvm', ['层级', '名称', '所属 VG', '容量', '剩余', '状态 / 底层'], lvmRows);
-  table('hardware', ['插槽', '容量 / 类型 / 频率', '厂商'], (hardware.memory_devices ?? []).map(d =>
-    [d.locator, [d.size, d.type, d.speed].filter(Boolean).join(' · '), d.manufacturer]));
+  table('hardware', ['插槽', '容量 / 类型 / 速率', '厂商', '型号', '序列号'], (hardware.memory_devices ?? []).map(d =>
+    [d.locator, [d.size, d.type, d.speed].filter(Boolean).join(' · '), d.manufacturer,d.part_number,d.serial]));
+  renderAgentInfo(metrics);
+  renderHardwareDetails(hardware,metrics,primary);
   table('interfaces', ['接口', '状态', '配置的 IP / 前缀', 'MAC 地址', '链路速率', 'MTU', '驱动 / 描述'],
     (hardware.network_interfaces ?? []).map(n => {
       const states = {'1':'up', '2':'down', '3':'testing', '4':'unknown', '5':'dormant', '6':'notpresent', '7':'lowerlayerdown'};
@@ -330,7 +338,9 @@ function chartSeries() {
   const series = new Map([
     ['cpu', ['CPU %', p => p.cpu_percent, percent]],
     ['memory', ['内存 %', p => p.memory_percent, percent]],
-    ['swap', ['Swap %', p => p.swap_percent, percent]]
+    ['swap', ['Swap %', p => p.swap_percent, percent]],
+ ['commit',['Windows 提交内存 %',p=>p.commit_percent,percent]],
+ ['pagefile',['Windows 页面文件 %',p=>p.pagefile_percent,percent]]
   ]);
   for (const p of points) {
     for (const service of p.services ?? []) {
@@ -341,7 +351,7 @@ function chartSeries() {
         [name + (field === 'read_bytes' ? ' 读取' : ' 写入'), point => point.rates?.[key]?.[field], byteRate]);
     }
     for (const k of Object.keys(p.rates ?? {})) {
-      const name = k.split('/').at(-1);
+      const name = k.startsWith('disk/') ? diskLabel(k) : k.split('/').pop();
       if (!k.startsWith('disk/') && !k.startsWith('net/')) continue;
       const metrics = k.startsWith('disk/') ? [['read_bytes', '读'], ['write_bytes', '写']] : [['rx_bytes', '接收'], ['tx_bytes', '发送']];
       for (const [field, label] of metrics) {
@@ -369,7 +379,7 @@ function renderChart() {
   const [label, accessor, format] = series.get(select.value);
   const result = points.map(p => [p.received_ms, accessor(p)]);
   const values = result.filter(([,n]) => Number.isFinite(n));
-  el('history-note').textContent = points.length ? points.length + ' 个上报点 · 采集窗口 ' + (points.at(-1).window_ms || dash) + ' ms · 横轴为中心端接收时间' : '暂无历史数据';
+  el('history-note').textContent = points.length ? points.length + ' 个上报点 · 采集窗口 ' + (points[points.length-1].window_ms || dash) + ' ms · 横轴为中心端接收时间' : '暂无历史数据';
   if (!values.length) {
     el('chart').replaceChildren(node('p', '所选指标暂无历史点', 'muted'));
     return;
@@ -381,7 +391,7 @@ function renderChart() {
     return e;
   };
   const svg = svgNode('svg', {viewBox: '0 0 900 230', role: 'img', 'aria-label': label + ' 历史曲线'});
-  const end = Date.now(), start = end - Number(el('range').value.slice(0, -1)) * 3600000;
+  const end = historyNow(), start = end - Number(el('range').value.slice(0, -1)) * 3600000;
   const max = Math.max(format === percent ? 100 : 1, ...values.map(([,n]) => n));
   const x = ms => 110 + 765 * (ms - start) / (end - start);
   const y = n => 190 - 170 * n / max;
@@ -425,53 +435,67 @@ async function refresh(revision) {
       const data = await api(endpoint);
       if (revision !== epoch) return;
       detail = data;
-      if (data.online) {
-        try {
-          const latest = await api(endpoint + '/query/latest', {method:'POST',headers:{'Content-Type':'application/json'}});
-          if (revision !== epoch) return;
-          liveMetrics = latest;
-          el('live-message').textContent = '';
-        } catch (error) {
-          if (revision !== epoch) return;
-          el('live-message').textContent = '实时查询暂不可用，展示最近上报数据：' + error.message;
-        }
-      }
       if (liveMetrics && Date.parse(data.metrics?.collected_at) >= Date.parse(liveMetrics.metrics?.collected_at)) liveMetrics = null;
       if (liveInventory && data.inventory_ms >= Date.parse(liveInventory.collected_at)) liveInventory = null;
-      recordDashboardSample(liveMetrics?.metrics ?? data.metrics,liveMetrics?.filesystems ?? data.filesystems,liveMetrics ? Date.now() : (data.latest_received_ms || Date.now()));
       renderDetail();
       const range = el('range').value;
       const windowMS = el('window').value;
       const processKey = el('dashboard-process').value;
-      const sameQuery = range === historyRange && windowMS === historyWindow && processKey === historyProcess;
-      if (!sameQuery || Date.now() - historyFetched >= 30000) {
+      const resources = {disk:el('dashboard-disk').value,network:el('dashboard-net').value,service:el('dashboard-service').value};
+      const selection = JSON.stringify([resources,processKey]);
+      const sameQuery = range === historyRange && windowMS === historyWindow && selection === historyProcess;
+      if (!sameQuery || data.latest_received_ms > (points[points.length-1]?.received_ms ?? 0) || Date.now() - historyFetched >= 30000) {
         if (!sameQuery) {
           points = [];
           el('chart').replaceChildren();
           el('history-note').textContent = '正在加载历史数据…';
         }
-        const cursor = sameQuery ? points.at(-1)?.received_ms : undefined;
-        const params = new URLSearchParams({range});
+        const cursor = sameQuery ? points[points.length-1]?.received_ms : undefined;
+        const params = new URLSearchParams({range,view:'dashboard',...resources});
         if (windowMS) params.set('window_ms', windowMS);
         if (processKey) params.set('process_key', processKey);
         if (cursor !== undefined) params.set('since_ms', cursor);
-        const history = await api(endpoint + '/history?' + params);
-        if (revision !== epoch) return;
-        // Include the cursor timestamp again so samples tied at the boundary are replaced together.
-        const cutoff = Date.now() - Number(range.slice(0, -1)) * 3600000;
+        // Read newest first and pin the upper bound across pages, even if
+        // another report arrives while older history is being loaded.
+        if (data.latest_received_ms) params.set('until_ms', data.latest_received_ms);
         const previous = cursor === undefined ? [] : points.filter(p => p.received_ms < cursor);
+        let history = [];
+        el('dashboard-note').textContent += ' · 正在加载历史数据…';
+        for (;;) {
+          const limit = Math.min(history.length ? 240 : 120, 3000 - history.length);
+          params.set('limit', limit);
+          params.set('offset', history.length);
+          const batch = await api(endpoint + '/history?' + params);
+          if (revision !== epoch) return;
+          history = batch.concat(history);
+          if (batch.length !== limit || history.length >= 3000) break;
+          if (history.length === batch.length) {
+            points = previous.concat(history).slice(-3000);
+            renderChart();
+            renderDashboards();
+            el('dashboard-note').textContent += ' · 正在加载较早的历史数据…';
+          }
+        }
+        const cutoff = historyNow() - Number(range.slice(0, -1)) * 3600000;
         points = previous.concat(history).filter(p => p.received_ms >= cutoff).slice(-3000);
         historyFetched = Date.now();
         historyRange = range;
         historyWindow = windowMS;
-        historyProcess = processKey;
+        historyProcess = selection;
         renderChart();
         renderDashboards();
       }
     }
     el('error').textContent = '';
   } catch (err) {
-    if (revision === epoch) el('error').textContent = err.message;
+    if (revision === epoch) {
+      el('error').textContent = '数据加载失败，5 秒后重试。' + err.message;
+      if (id) {
+        historyRange = '';
+        el('dashboard-note').textContent = points.length ? '历史加载中断，当前仅显示已加载数据。' : '历史数据加载失败，等待重试。';
+        el('history-note').textContent = el('dashboard-note').textContent;
+      }
+    }
   } finally {
     if (revision === epoch) nextRefresh = setTimeout(() => refresh(revision), 5000);
   }
@@ -488,7 +512,7 @@ async function live(kind) {
     if (kind === 'latest') liveMetrics = result;
     else liveInventory = result.inventory;
     renderDetail();
-    el('live-message').textContent = '已获取 Agent 快照';
+    el('live-message').textContent = '已获取 Agent 快照；仅更新当前值，历史趋势仍以定时上报入库数据为准。';
   } catch (err) {
     if (revision === epoch) el('live-message').textContent = err.message;
   }
@@ -508,8 +532,6 @@ function route() {
   el('history-note').textContent = '';
   historyRange = '';
   historyProcess = '';
-  dashboardSamples = [];
-  dashboardSampleKey = '';
   for (const name of ['dashboard-process','dashboard-service','dashboard-disk','dashboard-net']) { const select=el(name); select.replaceChildren(new Option('','')); delete select.dataset.options; }
   historyWindow = '';
   el('window').value = '';
@@ -525,7 +547,11 @@ el('window').addEventListener('change', () => {
   refresh(++epoch);
 });
 el('series').addEventListener('change', renderChart);
-for (const id of ['dashboard-disk','dashboard-net','dashboard-service']) el(id).addEventListener('change',renderDashboards);
+for (const id of ['dashboard-disk','dashboard-net']) el(id).addEventListener('change',()=>refresh(++epoch));
+el('dashboard-service').addEventListener('change',()=>{
+  renderDashboards();
+  refresh(++epoch);
+});
 el('dashboard-process').addEventListener('change',()=>refresh(++epoch));
 el('live-inventory').addEventListener('click', () => live('inventory'));
 el('live-metrics').addEventListener('click', () => live('latest'));

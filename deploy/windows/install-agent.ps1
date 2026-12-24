@@ -96,6 +96,14 @@ try {
     }
     $compatDefault = @($oldEnvironment | Where-Object { $_ -match '^GODEBUG=.*tlsmlkem=0' }).Count -gt 0
     $compat = Ask-Yes 'Enable TLS compatibility (tlsmlkem=0; choose y only if it fixed your handshake issue)' $compatDefault
+    $nvmlDefault = if ($null -ne $config.'windows-gpu-nvml') { [bool]$config.'windows-gpu-nvml' } else { $false }
+    $nvml = Ask-Yes 'Enable optional NVIDIA telemetry (requires NVIDIA driver/NVML)' $nvmlDefault
+    Set-Config $config 'windows-gpu-nvml' $nvml
+    if ($nvml) {
+        $nvmlPath = Ask 'Absolute nvml.dll path (empty uses trusted driver locations)' $config.'windows-nvml-path'
+        if ($nvmlPath -and -not [IO.Path]::IsPathRooted($nvmlPath)) { throw 'NVML path must be absolute.' }
+        Set-Config $config 'windows-nvml-path' $nvmlPath
+    }
     Write-Host 'Existing process-services settings will be preserved.'
     Write-Host "Target: $server; Host: $hostID; TLS: $tls"
     Write-Host "Install to $env:ProgramFiles\Monitor; configuration to $configDir"

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"compress/gzip"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -60,6 +61,12 @@ func TestPostgresRoundTrip(t *testing.T) {
 	}
 	defer db.db.Close()
 	testStoreRoundTrip(t, db)
+	var ts bool
+	if err := db.db.QueryRow("SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname='timescaledb')").Scan(&ts); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("TimescaleDB installed: %t", ts)
+	checkProjection(t, db)
 	cfgAlerts, err := loadAlertConfig(`{"enabled":true,"rules":{"service_stopped":{"trigger_count":1}},"receivers":{"test":{"url":"https://receiver.example/alerts"}}}`)
 	if err != nil {
 		t.Fatal(err)
@@ -181,6 +188,36 @@ func TestHistoryCursorIncludesAllSamplesAtBoundary(t *testing.T) {
 	if len(points) != 2 || points[0].ReceivedMS != boundary.UnixMilli() || points[1].ReceivedMS != boundary.UnixMilli() {
 		t.Fatalf("expected both boundary samples, got %+v", points)
 	}
+	for _, tc := range []struct {
+		offset   int
+		encoding string
+		gzip     bool
+	}{
+		{0, "br, gzip", true}, {1, "gzip;q=0", false},
+	} {
+		req := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/hosts/node/history?until_ms=%d&limit=2&offset=%d", boundary.UnixMilli(), tc.offset), nil)
+		req.SetPathValue("id", "node")
+		req.Header.Set("Accept-Encoding", tc.encoding)
+		rec := httptest.NewRecorder()
+		(&hub{store: store}).hostHistory(rec, req)
+		if rec.Code != 200 || (rec.Header().Get("Content-Encoding") == "gzip") != tc.gzip {
+			t.Fatalf("response %v %v", rec.Code, rec.Header())
+		}
+		decoder := json.NewDecoder(rec.Body)
+		if tc.gzip {
+			z, err := gzip.NewReader(rec.Body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer z.Close()
+			decoder = json.NewDecoder(z)
+		}
+		var page []historyPoint
+		if err := decoder.Decode(&page); err != nil || len(page) != 2 || page[0].ReceivedMS != boundary.UnixMilli()-int64(tc.offset)*1000 {
+			t.Fatalf("page %v: %v", page, err)
+		}
+	}
+
 }
 
 func TestSQLitePragmasOnReplacementConnection(t *testing.T) {

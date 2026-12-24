@@ -16,7 +16,7 @@ function global:Read-Host {
     return $global:InstallerAnswers.Dequeue()
 }
 try {
-    foreach ($answer in @('', '127.0.0.1:18443', 'windows-installer-test', 'n', 'n', 'y', 'y')) {
+    foreach ($answer in @('', '127.0.0.1:18443', 'windows-installer-test', 'n', 'n', 'y', 'n', 'y')) {
         $global:InstallerAnswers.Enqueue($answer)
     }
     & (Join-Path $package 'install-agent.ps1')
@@ -32,7 +32,7 @@ try {
 
     # Updating must preserve unrelated service environment settings and make a backup.
     Set-ItemProperty $registry -Name Environment -Value @('MONITOR_INSTALLER_TEST=kept', 'GODEBUG=tlsmlkem=0,asynctimerchan=1')
-    foreach ($answer in @('', '', 'n', 'n', 'n', 'y')) { $global:InstallerAnswers.Enqueue($answer) }
+    foreach ($answer in @('', '', 'n', 'n', 'n', 'n', 'y')) { $global:InstallerAnswers.Enqueue($answer) }
     & (Join-Path $package 'install-agent.ps1') -ConfigPath $configPath
     $entries = @((Get-ItemProperty $registry -Name Environment).Environment)
     if ('MONITOR_INSTALLER_TEST=kept' -notin $entries -or 'GODEBUG=asynctimerchan=1' -notin $entries) {

@@ -31,6 +31,14 @@ func main() {
 func run() error {
 	var grpcAddr, webAddr, dbPath, cert, key, ca, webCert, webKey, webUser string
 	var offlineAfter, retention time.Duration
+	var policy storagePolicy
+	var migrate bool
+	flag.BoolVar(&migrate, "migrate-history", false, "backfill structured history and exit")
+	flag.BoolVar(&policy.timescale, "timescaledb", false, "use installed PostgreSQL TimescaleDB extension")
+	flag.DurationVar(&policy.compression, "compress-after", 48*time.Hour, "Timescale compression age (0 skips policy creation)")
+	flag.DurationVar(&policy.retention[0], "retention-1m", 90*24*time.Hour, "one-minute aggregate retention")
+	flag.DurationVar(&policy.retention[1], "retention-5m", 365*24*time.Hour, "five-minute aggregate retention")
+	flag.DurationVar(&policy.retention[2], "retention-1h", 3*365*24*time.Hour, "hourly aggregate retention")
 	var alerts configfile.JSONValue
 	flag.Var(&alerts, "alerts", "JSON alert settings with rules and webhook receivers")
 	var tlsEnabled, webTLSEnabled bool
@@ -57,6 +65,24 @@ func run() error {
 	flag.DurationVar(&retention, "retention", 7*24*time.Hour, "history retention")
 	if err := configfile.Parse(flag.CommandLine, os.Args[1:], map[string]string{"web-password": "MONITOR_WEB_PASSWORD", "auth-token": "MONITOR_AUTH_TOKEN", "db": "MONITOR_DB"}); err != nil {
 		return err
+	}
+	if migrate {
+		db, err := openDatabase(driver, dbPath)
+		if err != nil {
+			return err
+		}
+		defer db.db.Close()
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		if err := db.configureStorage(ctx, policy); err != nil {
+			return err
+		}
+		count, err := db.migrateHistory(ctx)
+		log.Printf("history backfill committed %d samples", count)
+		if err != nil {
+			return err
+		}
+		return db.aggregate(ctx, time.Now())
 	}
 	alertCfg, err := loadAlertConfig(alerts.String())
 	if err != nil {
@@ -120,6 +146,9 @@ func run() error {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if err := storage.configureStorage(ctx, policy); err != nil {
+		return err
+	}
 	h := &hub{store: storage, offlineAfter: offlineAfter, sessions: make(map[string]*session), plaintext: !tlsEnabled, authToken: authToken, agentIssuer: issuer}
 	alertInit, cancelAlertInit := context.WithTimeout(ctx, 15*time.Second)
 	storage.alerts, err = newAlertEngine(alertInit, storage, alertCfg)
@@ -158,7 +187,9 @@ func run() error {
 		ticker := time.NewTicker(time.Hour)
 		defer ticker.Stop()
 		for ctx.Err() == nil {
-			if err := storage.prune(ctx, time.Now().Add(-retention)); err != nil && ctx.Err() == nil {
+			if err := storage.aggregate(ctx, time.Now()); err != nil {
+				log.Printf("aggregate history: %v", err)
+			} else if err := storage.prune(ctx, time.Now().Add(-retention)); err != nil && ctx.Err() == nil {
 				log.Printf("prune history: %v", err)
 			}
 			select {

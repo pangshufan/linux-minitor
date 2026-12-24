@@ -132,6 +132,7 @@ func readMetrics(id uint64) (*metricSnapshot, rawSample) {
 	} else {
 		s.Issues["memory"] = "invalid physical memory counters"
 	}
+	readWindowsExtendedMemory(s)
 	if err := windowsInterfaces(windows.MibIfTableNormal, func(row *windows.MibIfRow2) {
 		raw.counters[windowsInterfaceKey(row)] = map[string]uint64{
 			"rx_bytes": row.InOctets, "tx_bytes": row.OutOctets,
@@ -141,6 +142,7 @@ func readMetrics(id uint64) (*metricSnapshot, rawSample) {
 	}); err != nil {
 		s.Issues["network"] = err.Error()
 	}
+	markCounterSource(&raw, "net/", time.Now())
 	return s, raw
 }
 

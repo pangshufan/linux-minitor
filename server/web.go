@@ -1,6 +1,7 @@
 package main
 
 import (
+	"compress/gzip"
 	"context"
 	"embed"
 	"encoding/json"
@@ -33,6 +34,7 @@ func (h *hub) webRoutes(user, password string) http.Handler {
 	mux.HandleFunc("GET /api/hosts/{id}", h.hostDetails)
 	mux.HandleFunc("DELETE /api/hosts/{id}", h.retireHost)
 	mux.HandleFunc("GET /api/hosts/{id}/history", h.hostHistory)
+	mux.HandleFunc("GET /api/hosts/{id}/rollups", h.rollups)
 	mux.HandleFunc("POST /api/hosts/{id}/query/{kind}", h.liveQuery)
 	h.alertRoutes(mux)
 	h.agentCertificateRoutes(mux)
@@ -40,6 +42,7 @@ func (h *hub) webRoutes(user, password string) http.Handler {
 }
 
 type hostSummary struct {
+	Agent        json.RawMessage `json:"agent,omitempty"`
 	CPUSelection json.RawMessage `json:"cpu_selection,omitempty"`
 	Addresses    []string        `json:"ip_addresses"`
 	ID           string          `json:"host_id"`
@@ -82,6 +85,7 @@ func summarize(record hostRecord) hostSummary {
 		} `json:"hardware"`
 	}
 	var metric struct {
+		Agent    json.RawMessage   `json:"agent"`
 		BootedAt string            `json:"booted_at"`
 		Memory   map[string]uint64 `json:"memory_bytes"`
 		Windows  []struct {
@@ -97,6 +101,7 @@ func summarize(record hostRecord) hostSummary {
 	}
 	_ = json.Unmarshal(record.Inventory, &inventory)
 	_ = json.Unmarshal(record.Metrics, &metric)
+	result.Agent = metric.Agent
 	_ = json.Unmarshal(record.Filesystems, &filesystems)
 	if name := inventory.System["hostname"]; name != "" {
 		result.Name = name
@@ -197,12 +202,70 @@ func (h *hub) hostHistory(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "process_key is too long")
 		return
 	}
-	points, err := h.store.history(r.Context(), r.PathValue("id"), since, window, processKey)
+	// Pin the newest sample while reading backwards. Offset also handles
+	// multiple samples with the same millisecond timestamp.
+	until := int64(1<<63 - 1)
+	limit, offset := 3000, 0
+	var err error
+	q := r.URL.Query()
+	if q.Has("until_ms") {
+		until, err = strconv.ParseInt(q.Get("until_ms"), 10, 64)
+	}
+	if err == nil && q.Has("limit") {
+		limit, err = strconv.Atoi(q.Get("limit"))
+	}
+	if err == nil && q.Has("offset") {
+		offset, err = strconv.Atoi(q.Get("offset"))
+	}
+	if err != nil || until < 0 || limit < 1 || limit > 3000 || offset < 0 || offset >= 3000 {
+		writeError(w, 400, "invalid history bounds")
+		return
+	}
+	f, ok := dashboardSelection(r)
+	if !ok {
+		writeError(w, 400, "invalid dashboard selection")
+		return
+	}
+	var points []historyPoint
+	if f.view == "" {
+		points, err = h.store.historyPage(r.Context(), r.PathValue("id"), since, window, until, min(limit, 3000-offset), offset, processKey)
+	} else {
+		points, err = h.store.dashboardPage(r.Context(), r.PathValue("id"), since, window, until, min(limit, 3000-offset), offset, f)
+	}
 	if err != nil {
 		storageError(w, err)
 		return
 	}
+	w.Header().Add("Vary", "Accept-Encoding")
+	if len(points) > 1 && acceptsGzip(r.Header.Get("Accept-Encoding")) {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Content-Encoding", "gzip")
+		z := gzip.NewWriter(w)
+		if err := json.NewEncoder(z).Encode(points); err != nil {
+			log.Printf("history response: %v", err)
+		}
+		if err := z.Close(); err != nil {
+			log.Printf("history gzip: %v", err)
+		}
+		return
+	}
 	writeJSON(w, http.StatusOK, points)
+}
+
+func acceptsGzip(header string) bool {
+	for _, token := range strings.Split(header, ",") {
+		name, params, hasParams := strings.Cut(token, ";")
+		if !strings.EqualFold(strings.TrimSpace(name), "gzip") {
+			continue
+		}
+		if !hasParams {
+			return true
+		}
+		k, v, _ := strings.Cut(params, "=")
+		quality, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+		return strings.EqualFold(strings.TrimSpace(k), "q") && err == nil && quality > 0 && quality <= 1
+	}
+	return false
 }
 
 func (h *hub) liveQuery(w http.ResponseWriter, r *http.Request) {

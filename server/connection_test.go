@@ -163,3 +163,67 @@ func TestOptionalTLSAndToken(t *testing.T) {
 		})
 	}
 }
+
+// A host must accrue history before any Web route or reverse query is used.
+func TestSnapshotsPersistWithoutOpeningDashboard(t *testing.T) {
+	db, err := openStore(filepath.Join(t.TempDir(), "autonomous.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.db.Close()
+	h := &hub{store: db, plaintext: true, offlineAfter: 5 * time.Second, sessions: map[string]*session{}}
+	listener := bufconn.Listen(1024 * 1024)
+	defer listener.Close()
+	server := grpc.NewServer()
+	protocol.RegisterMonitorServer(server, h)
+	go server.Serve(listener)
+	defer server.Stop()
+	conn, err := grpc.NewClient("passthrough:///autonomous",
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return listener.DialContext(ctx) }),
+		grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	stream, err := protocol.NewMonitorClient(conn).Connect(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := stream.Send(&protocol.AgentMessage{Body: &protocol.AgentMessage_Hello{Hello: &protocol.Hello{
+		HostId: "new-node", RunId: "00000000000000000000000000000001", ReportIntervalMs: 1000,
+	}}}); err != nil {
+		t.Fatal(err)
+	}
+	if reply, err := stream.Recv(); err != nil || reply.GetAck() == nil {
+		t.Fatalf("registration: %v %v", reply, err)
+	}
+	start := time.Now().Add(-3 * time.Second)
+	for i := 1; i <= 3; i++ {
+		data, err := json.Marshal(map[string]any{"sample_id": i, "collected_at": start.Add(time.Duration(i) * time.Second),
+			"windows": []any{map[string]any{"requested_ms": 1000, "cpu_percent": map[string]any{"cpu": map[string]any{"busy": i * 10}}}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := stream.Send(&protocol.AgentMessage{Body: &protocol.AgentMessage_Snapshot{Snapshot: &protocol.Snapshot{MetricsJson: data}}}); err != nil {
+			t.Fatal(err)
+		}
+		// The heartbeat ack is a barrier: the preceding snapshot must have committed.
+		if err := stream.Send(&protocol.AgentMessage{Body: &protocol.AgentMessage_Heartbeat{Heartbeat: &protocol.Heartbeat{LatestSampleId: uint64(i)}}}); err != nil {
+			t.Fatal(err)
+		}
+		if reply, err := stream.Recv(); err != nil || reply.GetAck() == nil {
+			t.Fatalf("unexpected query/response without a browser: %v %v", reply, err)
+		}
+	}
+	history, err := db.history(ctx, "new-node", start.Add(-time.Second), 1000)
+	if err != nil || len(history) != 3 {
+		t.Fatalf("new host history before any dashboard access: %v %v", history, err)
+	}
+	for i, point := range history {
+		if point.CPU == nil || *point.CPU != float64((i+1)*10) {
+			t.Fatalf("wrong autonomous history point: %+v", point)
+		}
+	}
+}
